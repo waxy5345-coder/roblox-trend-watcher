@@ -1,0 +1,64 @@
+# Surveille Roblox toutes les 15 minutes sur les serveurs de GitHub (meme PC eteint)
+# et envoie les alertes sur ton telephone via l'appli ntfy.
+name: Roblox Trend Watcher
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'   # GitHub peut avoir quelques minutes de retard
+  workflow_dispatch:          # bouton "Run workflow" pour lancer a la main
+    inputs:
+      test_notif:
+        description: "Envoyer juste une notification de test ?"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write             # pour enregistrer alertes.csv dans le depot
+
+concurrency:
+  group: roblox-watch
+  cancel-in-progress: false
+
+jobs:
+  surveiller:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # L'historique des joueurs est garde dans le cache de GitHub (pas dans le depot)
+      - name: Recuperer l'historique
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: etat-${{ github.run_id }}
+          restore-keys: etat-
+
+      - name: Analyser Roblox
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TEST_NOTIF: ${{ inputs.test_notif && '1' || '0' }}
+        run: python roblox_watcher.py
+
+      - name: Sauver l'historique
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: etat-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Enregistrer les alertes dans le depot
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in alertes.csv derniere_verification.txt; do
+            if [ -f "$f" ]; then git add "$f"; fi
+          done
+          if ! git diff --cached --quiet; then
+            git commit -m "Alertes Roblox $(date -u '+%Y-%m-%d %H:%M') UTC"
+            git push
+          fi
