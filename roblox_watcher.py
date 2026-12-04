@@ -42,6 +42,10 @@ HISTORIQUE_HEURES = 48
 
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+DISCORD_BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()  # bot qui t'ecrit en prive
+DISCORD_USER_ID = os.environ.get("DISCORD_USER_ID", "").strip()      # facultatif
+DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK", "").strip()      # autre option : un salon
+DISCORD_API = "https://discord.com/api/v10"
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 
 ICI = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +54,7 @@ HIST_FILE = os.path.join(DATA, "historique.json")
 ETAT_FILE = os.path.join(DATA, "alertes_envoyees.json")
 PANNE_FILE = os.path.join(DATA, "panne.json")
 COUV_FILE = os.path.join(DATA, "couverture.txt")
+DM_FILE = os.path.join(DATA, "discord_dm.txt")
 ALERT_CSV = os.path.join(ICI, "alertes.csv")
 HEARTBEAT = os.path.join(ICI, "derniere_verification.txt")
 UA = "Mozilla/5.0 (compatible; RobloxTrendWatcher/1.0)"
@@ -169,9 +174,91 @@ def genre_fr(g):
     return " / ".join(GENRES_FR.get(p.strip().lower()) or traduire(p.strip()) for p in g.split(" / "))
 
 
+def message_discord(titre, message, lien="", lien_ff="", urgent=False):
+    """Message Discord : un encadre rouge (urgent) ou orange, avec les liens en bas."""
+    liens = []
+    if lien:
+        liens.append(f"[▶ Voir le jeu Roblox]({lien})")
+    if lien_ff:
+        liens.append(f"[🔎 Déjà sur Fortnite ?]({lien_ff})")
+    desc = message + ("\n\n" + "  ·  ".join(liens) if liens else "")
+    embed = {"title": titre[:256], "description": desc[:4000], "color": 0xE03131 if urgent else 0xF08C00,
+             "timestamp": datetime.now(timezone.utc).isoformat()}
+    if lien:
+        embed["url"] = lien
+    return {
+        "content": "🚨 **URGENT**" if urgent else "🔥",
+        "allowed_mentions": {"parse": []},
+        "embeds": [embed],
+    }
+
+
+def requete_discord(url, corps=None, methode="POST", bot=False):
+    """Appel a Discord (avec nouvel essai si Discord demande d'attendre)."""
+    entetes = {"Content-Type": "application/json", "User-Agent": "DiscordBot (https://github.com, 1.0)"}
+    if bot:
+        entetes["Authorization"] = f"Bot {DISCORD_BOT_TOKEN}"
+    donnees = json.dumps(corps).encode("utf-8") if corps is not None else None
+    for essai in range(3):
+        req = urllib.request.Request(url, data=donnees, headers=entetes, method=methode)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                txt = r.read().decode("utf-8")
+            return json.loads(txt) if txt else None
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")
+            if e.code == 429 and essai < 2:
+                try:
+                    attente = float(json.loads(detail).get("retry_after", 2))
+                except ValueError:
+                    attente = 2
+                time.sleep(min(attente, 30) + 0.5)
+                continue
+            raise RuntimeError(f"HTTP {e.code} {detail[:200]}") from None
+    return None
+
+
+def salon_prive():
+    """Conversation privee entre le bot et toi (retrouvee toute seule, puis gardee en memoire)."""
+    try:
+        with open(DM_FILE, encoding="utf-8") as f:
+            canal = f.read().strip()
+        if canal:
+            return canal
+    except OSError:
+        pass
+    uid = DISCORD_USER_ID
+    if not uid:
+        # Pas d'identifiant donne : on prend le proprietaire du serveur ou le bot a ete invite (toi)
+        serveurs = requete_discord(DISCORD_API + "/users/@me/guilds", methode="GET", bot=True) or []
+        if not serveurs:
+            raise RuntimeError("le bot n'est sur aucun serveur : invite-le sur ton serveur Discord")
+        uid = requete_discord(f"{DISCORD_API}/guilds/{serveurs[0]['id']}", methode="GET", bot=True)["owner_id"]
+    canal = requete_discord(DISCORD_API + "/users/@me/channels", {"recipient_id": uid}, bot=True)["id"]
+    os.makedirs(DATA, exist_ok=True)
+    with open(DM_FILE, "w", encoding="utf-8") as f:
+        f.write(canal)
+    return canal
+
+
+def envoyer_discord(payload):
+    try:
+        if DISCORD_BOT_TOKEN:
+            requete_discord(f"{DISCORD_API}/channels/{salon_prive()}/messages", payload, bot=True)
+        else:
+            requete_discord(DISCORD_WEBHOOK, dict(payload, username="Alertes Roblox"))
+        time.sleep(1)  # Discord limite le nombre de messages par seconde
+    except Exception as e:  # noqa: BLE001  une notif ratee ne doit pas tout bloquer
+        log(f"Discord impossible : {e}")
+
+
 def notifier(titre, message, lien="", lien_ff="", urgent=False):
-    if DRY_RUN or not NTFY_TOPIC:
+    if DRY_RUN or not (NTFY_TOPIC or DISCORD_WEBHOOK or DISCORD_BOT_TOKEN):
         log(f"[NOTIF{' URGENTE' if urgent else ''}] {titre} | {message}")
+        return
+    if DISCORD_BOT_TOKEN or DISCORD_WEBHOOK:
+        envoyer_discord(message_discord(titre, message, lien, lien_ff, urgent))
+    if not NTFY_TOPIC:
         return
     payload = {
         "topic": NTFY_TOPIC,
@@ -280,7 +367,7 @@ def gerer_panne(nb_jeux, derniere_erreur):
 def main():
     os.makedirs(DATA, exist_ok=True)
     if os.environ.get("TEST_NOTIF") == "1":
-        notifier("Roblox Trend Watcher", "Notification de test : les alertes arrivent bien sur ton téléphone !",
+        notifier("Roblox Trend Watcher", "Message de test : les alertes arrivent bien en message privé sur Discord ! Tu recevras ici les jeux Roblox qui explosent.",
                  "https://www.roblox.com/charts")
         return
 
