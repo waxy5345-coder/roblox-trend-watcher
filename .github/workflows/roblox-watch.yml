@@ -40,7 +40,7 @@ jobs:
 
       - name: Analyser Roblox
         env:
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           TEST_NOTIF: ${{ inputs.test_notif && '1' || '0' }}
         run: python roblox_watcher.py
 
